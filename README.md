@@ -101,6 +101,7 @@ The skill turns that output into a report (TL;DR, what went well, problems table
 | Variable | Default | Effect |
 |---|---|---|
 | `TASKBOARD_OWNER` | `herdr:$HERDR_PANE_ID` inside Herdr, else `<agent>@<worktree name>` | Owner identity for claims; `--owner` overrides it |
+| `TASKBOARD_BOARD` | *(empty — root board)* | Sibling board name under `.git/taskboard/boards/<name>/` for parallel unrelated squads; `--board` overrides it (also honored by `retro.py`) |
 | `XDG_DATA_HOME` | `~/.local/share` | Backup root |
 
 ## Known limits

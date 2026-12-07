@@ -10,10 +10,10 @@ One board per git clone, shared by every worktree of it: `<git-common-dir>/taskb
 ## Run the helper
 
 ```sh
-python3 <directory of this SKILL.md>/taskboard.py [--owner NAME] <command>
+python3 <directory of this SKILL.md>/taskboard.py [--owner NAME] [--board NAME] <command>
 ```
 
-Run it from inside your worktree. The first call connects the worktree, and every later call repeats that check, so no setup step is needed. After the first call, `python3 .taskboard/tb <command>` from the worktree root does the same. `--owner` goes before the command. Do not read or edit `.taskboard/board.md` directly: `list` and `show` print what you need in fewer tokens, and the helper is the only safe way to write the board.
+Run it from inside your worktree. The first call connects the worktree, and every later call repeats that check, so no setup step is needed. After the first call, `python3 .taskboard/tb <command>` from the worktree root does the same. `--owner` and `--board` go before the command. For parallel unrelated squads sharing one clone, pass `--board NAME` or export `TASKBOARD_BOARD=NAME` (stored under `.git/taskboard/boards/<name>/` with isolated lock, log, backups and `new`, while `.taskboard/tb` stays shared across all worktrees). Do not read or edit `.taskboard/board.md` directly: `list` and `show` print what you need in fewer tokens, and the helper is the only safe way to write the board.
 
 | Command | Use |
 |---|---|

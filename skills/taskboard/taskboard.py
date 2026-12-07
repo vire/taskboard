@@ -48,6 +48,8 @@ WAIT = re.compile(r"^(?:awaiting\s+)?(owner|coordinator|reader|decision|ci|bot|r
 GATES = ("owner", "reader", "decision")  # waits only a human can clear; list shows them as blocked
 GATE_LINES = ("after", "cmd", "due")  # optional lines under a --blocked reason, stored as fields
 FIELDS = ("due", "linear", "prs", "step")  # optional task fields set with --set key=value
+BOARD_NAME = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+RESERVED_BOARDS = {"root", "default", "all", "boards"}
 FOLLOW_UP = re.compile(r"left to|follow[- ]?up|\bTODO\b", re.I)
 PR_REF = re.compile(r"(?:#|\bPR\s*#?)(\d{2,})\b")
 MERGED = re.compile(r"(?:#|\bPR\s*#?)(\d{2,})\b(?:\s+is)?\s+\(?merged\b(?!\s+(?:origin/)?main\b|\s+with\b)", re.I)
@@ -345,18 +347,31 @@ class Board:
 # ---------------------------------------------------------------- repo, storage, locking
 
 
+def validate_board(name: str | None) -> str:
+    b = (name or "").strip()
+    if not b:
+        return ""
+    if b in RESERVED_BOARDS or not BOARD_NAME.match(b):
+        raise BoardError(f"invalid board name {b!r}; use lowercase letters, digits, '.', '_' or '-' "
+                         f"(not {', '.join(sorted(RESERVED_BOARDS))})")
+    return b
+
+
 class Repo:
-    def __init__(self, owner: str | None = None):
+    def __init__(self, owner: str | None = None, board: str | None = None):
         common, self.top, self.exclude = git(
             "rev-parse", "--path-format=absolute", "--git-common-dir", "--show-toplevel", "--git-path", "info/exclude")
-        self.dir = os.path.join(common, "taskboard")
+        self.root = os.path.join(common, "taskboard")
+        self.board_name = validate_board(board if board is not None else os.environ.get("TASKBOARD_BOARD"))
+        self.dir = os.path.join(self.root, "boards", self.board_name) if self.board_name else self.root
         self.board = os.path.join(self.dir, "board.md")
         self.log = os.path.join(self.dir, "log.jsonl")
         self.lockfile = os.path.join(self.dir, ".lock")
         repo_root = os.path.dirname(common) if os.path.basename(common) == ".git" else common
         slug = f"{os.path.basename(repo_root)}-{hashlib.sha1(common.encode()).hexdigest()[:8]}"
         data = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
-        self.backups = os.path.join(data, "taskboard", slug)
+        self.backups = (os.path.join(data, "taskboard", slug, "boards", self.board_name) if self.board_name
+                        else os.path.join(data, "taskboard", slug))
         agent = agent_name() or os.environ.get("USER", "agent")
         herdr = os.environ.get("HERDR_PANE_ID") if os.environ.get("HERDR_ENV") == "1" else None
         # ponytail: worktrees sharing a basename share the default owner; set TASKBOARD_OWNER if that bites
@@ -373,13 +388,13 @@ class Repo:
             f.seek(0)
             if "/.taskboard" not in f.read().splitlines():
                 f.write("\n/.taskboard\n")
-        link(os.path.join(self.top, ".taskboard"), self.dir)
+        link(os.path.join(self.top, ".taskboard"), self.root)
         for line in git("worktree", "list", "--porcelain"):
             wt = line[len("worktree "):]
             if line.startswith("worktree ") and wt != self.top and os.path.exists(os.path.join(wt, ".git")):
                 with contextlib.suppress(BoardError, OSError):  # a stray file there only matters to its own worktree
-                    link(os.path.join(wt, ".taskboard"), self.dir)
-        link(os.path.join(self.dir, "tb"), os.path.realpath(__file__))
+                    link(os.path.join(wt, ".taskboard"), self.root)
+        link(os.path.join(self.root, "tb"), os.path.realpath(__file__))
 
     def read(self) -> str:
         return pathlib.Path(self.board).read_text()
@@ -515,8 +530,9 @@ def row(board: Board, section: str, it: Item) -> str:
 
 
 def cmd_init(args, r: Repo) -> str:
+    flag = f" --board {r.board_name}" if r.board_name else ""
     return (f"board:   {r.board}\nlink:    {os.path.join(r.top, '.taskboard')}\nlog:     {r.log}\n"
-            f"backups: {r.backups}\nrun:     python3 .taskboard/tb --help")
+            f"backups: {r.backups}\nrun:     python3 .taskboard/tb{flag} --help")
 
 
 def cmd_list(args, r: Repo) -> str:
@@ -530,19 +546,20 @@ def cmd_list(args, r: Repo) -> str:
     elif args.plan not in {p.id for p in board.items["Plans"]}:
         raise BoardError(f"no such plan {args.plan}")
     if args.check:
-        return check(board)
+        return check(board, args.plan)
     for section, it in board.tasks():
         if (args.all or section != "Done") and args.plan in (None, it.get("plan")):
             out.append(row(board, section, it))
     return "\n".join(out) if out else "board is empty; create a plan with: plan \"Title\" --body \"...\""
 
 
-def problems(b: Board) -> list[str]:
+def problems(b: Board, plan: str | None = None) -> list[str]:
     """Overdue tasks, idle-ready plans and open task text naming a PR that is marked merged or done."""
-    open_ = [(s, i) for s, i in b.tasks() if s != "Done"]
+    open_ = [(s, i) for s, i in b.tasks() if s != "Done" and plan in (None, i.get("plan"))]
+    plans = [p for p in b.items["Plans"] if plan in (None, p.id)]
     today = utcnow().date().isoformat()
     out = [f"!due {i.id} is past due {i.get('due')} ({i.blocked or s})" for s, i in open_ if i.get("due") and i.get("due") < today]
-    out += [f"!idle-ready {p.id} has ready {', '.join(b.idle_ready(p.id))} and nobody doing" for p in b.items["Plans"]
+    out += [f"!idle-ready {p.id} has ready {', '.join(b.idle_ready(p.id))} and nobody doing" for p in plans
             if b.idle_ready(p.id)]
     merged = {n for items in b.items.values() for i in items for line in i.lines for n in MERGED.findall(line)}
     merged |= {n for i in b.items["Done"] for line in i.section("Evidence") for n in PR_REF.findall(line)}
@@ -550,12 +567,13 @@ def problems(b: Board) -> list[str]:
                   for n in sorted(set(PR_REF.findall(i.claims())) & merged)]
 
 
-def check(b: Board) -> str:
+def check(b: Board, plan: str | None = None) -> str:
     """Problems a watchdog should raise; the last line always proves the board was read."""
-    open_ = [i for s, i in b.tasks() if s != "Done"]
-    out = problems(b)
+    open_ = [i for s, i in b.tasks() if s != "Done" and plan in (None, i.get("plan"))]
+    plans = [p for p in b.items["Plans"] if plan in (None, p.id)]
+    out = problems(b, plan)
     gates = sum(1 for i in open_ if i.waiting_on in GATES)
-    out.append(f"check: scanned {len(open_)} open tasks, {gates} gates, {len(b.items['Plans'])} plans at {stamp()}; "
+    out.append(f"check: scanned {len(open_)} open tasks, {gates} gates, {len(plans)} plans at {stamp()}; "
                f"{len(out)} problems")
     if len(out) > 1:
         raise Notice("\n".join(out), EXIT_ATTENTION)
@@ -995,7 +1013,9 @@ def cmd_claim(args, r: Repo) -> str:
             if b.waiting(it):
                 raise Notice(f"{it.id} still waits on {', '.join(b.waiting(it))}", EXIT_NOTHING)
         else:
-            todo = [i for i in b.items["Todo"] if args.plan in (None, i.get("plan"))]
+            proposals = {p.id for p in b.items["Plans"] if p.title == "Proposals"}
+            todo = [i for i in b.items["Todo"]
+                    if args.plan in (None, i.get("plan")) and (args.plan or i.get("plan") not in proposals)]
             it = next((i for i in todo if not b.waiting(i)), None)
             if it is None:
                 raise Notice(why_nothing(b, args.plan), EXIT_NOTHING)
@@ -1141,7 +1161,8 @@ def cmd_new(args, r: Repo) -> str:
         files = {f"taskboard/{n}": os.path.join(r.dir, n) for n in sorted(os.listdir(r.dir))
                  if n != ".lock" and os.path.isfile(os.path.join(r.dir, n)) and not os.path.islink(os.path.join(r.dir, n))}
         files.update({f"backups/{n}": os.path.join(r.backups, n) for n in r.list_backups()})
-        archive = os.path.join(os.path.dirname(r.dir), f"backup-{utcnow():%Y%m%dT%H%M%SZ}.tar.gz")
+        prefix = f"backup-{r.board_name}-" if r.board_name else "backup-"
+        archive = os.path.join(os.path.dirname(r.root), f"{prefix}{utcnow():%Y%m%dT%H%M%SZ}.tar.gz")
         with tarfile.open(archive, "x:gz") as tar:
             for name, path in files.items():
                 tar.add(path, arcname=name)
@@ -1161,6 +1182,7 @@ def parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="taskboard", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--owner", help="identity for claims and ownership (default: $TASKBOARD_OWNER, else herdr:$HERDR_PANE_ID in Herdr, else <agent>@<worktree>)")
+    p.add_argument("--board", help="sibling board name under .git/taskboard/boards/<name> (default: $TASKBOARD_BOARD, else root board)")
     sub = p.add_subparsers(dest="cmd", required=True, metavar="command")
 
     def cmd(name, fn, help_):
@@ -1248,7 +1270,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
     r = None
     try:
-        r = Repo(args.owner)
+        r = Repo(args.owner, args.board)
         r.ensure_init()
         print(args.fn(args, r))
         return 0

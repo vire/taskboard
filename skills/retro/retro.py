@@ -145,12 +145,20 @@ def reason_key(e: dict) -> str:
     return " ".join(r.split()[:4]).rstrip(";:,.")
 
 
+BOARD_NAME = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+RESERVED_BOARDS = {"root", "default", "all", "boards"}
+
+
 def default_paths() -> tuple[str, str]:
     r = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
                        capture_output=True, text=True, check=False)
     if r.returncode:
         raise SystemExit(f"retro: {r.stderr.strip() or 'not in a git repository'}; pass --log and --board")
-    d = os.path.join(r.stdout.strip(), "taskboard")
+    name = (os.environ.get("TASKBOARD_BOARD") or "").strip()
+    if name and (name in RESERVED_BOARDS or not BOARD_NAME.match(name)):
+        raise SystemExit(f"retro: invalid TASKBOARD_BOARD {name!r}")
+    root = os.path.join(r.stdout.strip(), "taskboard")
+    d = os.path.join(root, "boards", name) if name else root
     return os.path.join(d, "log.jsonl"), os.path.join(d, "board.md")
 
 
