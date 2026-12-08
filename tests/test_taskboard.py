@@ -262,8 +262,8 @@ class BoardCase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         root = os.path.realpath(self.tmp.name)
-        self.env = {"XDG_DATA_HOME": os.path.join(root, "xdg"), "TASKBOARD_OWNER": "", "HERDR_ENV": "", "HERDR_PANE_ID": "",
-                    **self.extra_env}
+        self.env = {"XDG_DATA_HOME": os.path.join(root, "xdg"), "TASKBOARD_OWNER": "", "TASKBOARD_BOARD": "",
+                    "HERDR_ENV": "", "HERDR_PANE_ID": "", **self.extra_env}
         self._old_env = {k: os.environ.get(k) for k in self.env}
         os.environ.update(self.env)
         self.main = os.path.join(root, "repo")
@@ -616,7 +616,8 @@ class TaskboardTest(BoardCase):
         before = self.ok(self.main, "show", a)
         self.ok(self.wts[1], "note", a, "#1642 merged 08:34Z; done-when 2 is moot")
         after = self.ok(self.main, "show", a)
-        self.assertIn("claude@wt1: #1642 merged 08:34Z", after)
+        who = tb.agent_name() or os.environ.get("USER", "agent")
+        self.assertIn(f"{who}@wt1: #1642 merged 08:34Z", after)
         self.assertEqual([l for l in before.splitlines() if l.startswith("- ") and not l.startswith("- 20")],
                          [l for l in after.splitlines() if l.startswith("- ") and not l.startswith("- 20")])
         for target in (b, plan):
@@ -710,6 +711,64 @@ class TaskboardTest(BoardCase):
         self.assertIn(a, self.board_text())
         self.ok(self.main, "new", "--force")
         self.assertEqual(self.board_text(), tb.TEMPLATE)
+
+    def test_sibling_boards_isolate_plans_backups_new_and_share_worktree_links(self):
+        p_bill = self.ok(self.main, "--board", "billing", "plan", "Billing work")
+        t_bill = self.ok(self.main, "--board", "billing", "add", "Invoice", "--plan", p_bill,
+                         "--outcome", "billed", "--done-when", "ok")
+        p_up = self.ok(self.wts[0], "--board", "uploads", "plan", "Upload work")
+        t_up = self.ok(self.wts[0], "--board", "uploads", "add", "Chunk", "--plan", p_up,
+                       "--outcome", "chunked", "--done-when", "ok")
+        self.assertEqual((p_bill, t_bill), ("P-001", "TB-0001"))
+        self.assertEqual((p_up, t_up), ("P-001", "TB-0001"))
+        # Every worktree keeps .taskboard pointed at the shared root, never clobbering siblings.
+        root_dir = os.path.realpath(os.path.join(self.main, ".git", "taskboard"))
+        for wt in (self.main, self.wts[0], self.wts[1]):
+            self.assertEqual(os.path.realpath(os.path.join(wt, ".taskboard")), root_dir)
+            self.assertTrue(os.path.exists(os.path.join(wt, ".taskboard", "tb")))
+        # Claiming on billing does not block `new` on uploads, nor affect root or uploads backups.
+        self.ok(self.wts[0], "--board", "billing", "claim")
+        self.assertIn("board is empty", self.ok(self.main, "list"))
+        self.assertNotIn("Invoice", self.ok(self.wts[1], "--board", "uploads", "list"))
+        out = self.ok(self.wts[1], "--board", "uploads", "new")
+        self.assertIn("backup-uploads-", out)
+        self.assertTrue(list(pathlib.Path(self.main, ".git").glob("backup-uploads-*.tar.gz")))
+        # Billing still has its claimed task and its own backups intact.
+        self.assertIn("Invoice", self.ok(self.main, "--board", "billing", "list"))
+        self.assertIn("board-", self.ok(self.main, "--board", "billing", "restore"))
+
+    def test_board_env_and_validation(self):
+        old = os.environ.get("TASKBOARD_BOARD")
+        try:
+            os.environ["TASKBOARD_BOARD"] = "alpha"
+            p = self.ok(self.main, "plan", "Alpha")
+            self.assertEqual(p, "P-001")
+            self.assertIn("Alpha", self.ok(self.wts[0], "list"))
+            # Explicit --board overrides TASKBOARD_BOARD
+            self.assertIn("board is empty", self.ok(self.wts[0], "--board", "beta", "list"))
+            for bad in ("../escape", "a/b", "root", "default", "all", "boards", "UPPER", "has space"):
+                code, out = self.tb(self.main, "--board", bad, "list")
+                self.assertEqual(code, 1, (bad, out))
+                self.assertIn("invalid board name", out)
+        finally:
+            os.environ.pop("TASKBOARD_BOARD", None) if old is None else os.environ.__setitem__("TASKBOARD_BOARD", old)
+
+    def test_check_scopes_to_plan_and_claim_skips_proposals(self):
+        prop = self.ok(self.main, "plan", "Proposals")
+        self.ok(self.main, "add", "Idea", "--plan", prop, "--outcome", "maybe", "--done-when", "later")
+        p1 = self.ok(self.main, "plan", "Track 1")
+        t1 = self.ok(self.main, "add", "Real task", "--plan", p1, "--outcome", "real", "--done-when", "ok")
+        p2 = self.ok(self.main, "plan", "Track 2")
+        self.ok(self.main, "add", "Other task", "--plan", p2, "--outcome", "other", "--done-when", "ok")
+        # Unscoped claim skips Proposals and picks Real task (t1)
+        self.assertIn(t1, self.ok(self.wts[0], "claim").splitlines()[0])
+        # Track 1 has a doing task so --plan p1 --check is clean even while Track 2 is !idle-ready
+        code, out = self.tb(self.main, "list", "--plan", p1, "--check")
+        self.assertEqual(code, 0, out)
+        self.assertIn("0 problems", out)
+        code, out = self.tb(self.main, "list", "--plan", p2, "--check")
+        self.assertEqual(code, 4, out)
+        self.assertIn(f"!idle-ready {p2}", out)
 
 
 class StandupTest(BoardCase):

@@ -139,6 +139,19 @@ class RetroTest(unittest.TestCase):
         self.assertEqual(self.row(out, "| complete |")[1], "2")  # refusals count as events too
         self.assertIn("#42, #77", out)
 
+    def test_default_paths_honors_taskboard_board_env(self):
+        old = os.environ.get("TASKBOARD_BOARD")
+        try:
+            os.environ["TASKBOARD_BOARD"] = "billing"
+            log, board = retro.default_paths()
+            self.assertTrue(log.endswith(os.path.join("taskboard", "boards", "billing", "log.jsonl")), log)
+            self.assertTrue(board.endswith(os.path.join("taskboard", "boards", "billing", "board.md")), board)
+            os.environ["TASKBOARD_BOARD"] = "../bad"
+            with self.assertRaises(SystemExit):
+                retro.default_paths()
+        finally:
+            os.environ.pop("TASKBOARD_BOARD", None) if old is None else os.environ.__setitem__("TASKBOARD_BOARD", old)
+
 
 if __name__ == "__main__":
     unittest.main()
