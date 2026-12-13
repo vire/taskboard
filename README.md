@@ -22,6 +22,8 @@ ln -s ~/code/taskboard/skills/taskboard ~/.agents/skills/taskboard
 ln -s ~/code/taskboard/skills/taskboard ~/.claude/skills/taskboard
 ln -s ~/code/taskboard/skills/retro ~/.agents/skills/taskboard-retro    # optional retro skill
 ln -s ~/code/taskboard/skills/retro ~/.claude/skills/taskboard-retro
+ln -s ~/code/taskboard/skills/setup-team ~/.agents/skills/setup-team    # optional team setup skill
+ln -s ~/code/taskboard/skills/setup-team ~/.claude/skills/setup-team
 ```
 
 ## Use
@@ -95,6 +97,16 @@ python3 ~/code/taskboard/skills/retro/retro.py --log copy/log.jsonl --board copy
 ```
 
 The skill turns that output into a report (TL;DR, what went well, problems table, ranked recommendations), can cross-check PRs with `gh`, and asks a second model to challenge the draft when one is reachable. It saves the report to `.taskboard/retro-<date>.md`.
+
+## Teams
+
+A team names the roles that work a plan and, for each, the CLI, model, reasoning effort, count and escalation model. Out of the box the board uses a built-in team: a coordinator / integrator, an implementer (1, up to 2), a test / verification engineer, an independent reviewer (1, up to 2) and an on-demand consultant / challenger.
+
+- `/taskboard:setup-team` (the `setup-team` skill) asks which roles, models, efforts, counts and review label names to use, shows the file, and saves `.taskboard/team.json` once you confirm. The file is shared by every worktree and named board of the clone and stays out of git.
+- A plan can change one role's `default`, `runtime`, `model`, `effort` or `escalation` in `team-P-001.json` beside its board. `new` archives and removes these.
+- `python3 .taskboard/tb team [--plan P-001]` prints the effective team as JSON; `--role implementer --slot 2` prints one agent's settings and its owner name `P-001-implementer-2`. Invalid files fail with the file and field named.
+
+The helper validates and serves settings. It does not start agents or switch models.
 
 ## Configuration
 

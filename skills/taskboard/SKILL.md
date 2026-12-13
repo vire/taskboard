@@ -31,6 +31,7 @@ Run it from inside your worktree. The first call connects the worktree, and ever
 | `complete ID --evidence "..." [--evidence ...] [--spawn "title" ...] [--cleanup "..."]` | Move to Done with evidence, one bullet per flag: commit SHA, PR link, file path, checks run. `--spawn` adds each follow-up as a task; `--cleanup` says what happened to the worktree |
 | `release ID --handoff "..."` | Put the task back on top of Todo for someone else |
 | `close ID --reason "..."` | Move a Todo or In progress task to Done as `closed` (not done), reason recorded as evidence. Dependents treat it like a done task |
+| `team [--plan P-001] [--role R --slot N]` | The team as JSON (see Teams). With `--role`, one agent's settings and its owner name `<plan>-<role>-<slot>`. Reads only |
 | `restore [BACKUP]` | List backups or restore one (user-directed) |
 | `new [--force]` | Archive board, log and backups into `backup-<utc>.tar.gz` beside the board dir, check the archive, start a fresh board. Refuses while tasks are in progress (user-directed) |
 
@@ -73,6 +74,16 @@ Run a batch pipeline as one plan per batch with one task per step, so `list --pl
 ## Prompting a worker
 
 One line is enough: `Use the taskboard skill with --owner worker-2 and claim TB-0007`. Give each worker in a shared checkout its own `--owner`: subagents inherit the orchestrator's environment, and a Herdr pane identifies only itself, not the agents it spawns.
+
+## Teams
+
+A team says which roles work a plan, with each role's CLI, model, effort, count and escalation. The built-in team is a coordinator / integrator, an implementer (1, up to 2), a test / verification engineer, an independent reviewer (1, up to 2) and an on-demand consultant / challenger. `.taskboard/team.json` replaces it for the clone; `/taskboard:setup-team` writes that file. A plan file beside the board, `team-P-001.json`, may change a role's `default`, `runtime`, `model`, `effort` or `escalation` for that plan only.
+
+- **Start an agent:** `team --plan P-001 --role implementer --slot 2` prints its settings and owner `P-001-implementer-2`. Use that `--owner` on every command. If the printed CLI, model or effort is not what you run on, stop and tell the coordinator.
+- **Coordinator:** the only coordination owner. Plan from `default`, never start more agents of a role than `max`, record shared contracts and escalations (when `escalation.when` applies) with `note`.
+- **Reviewer:** run `review_command` with the PR number for `<pr>`. Post a GitHub COMMENT review on the current head: a verdict (`approve`, `approve-with-notes`, `request-changes`), blockers with `path:line` and reproduction, nonblocking notes, and last this hidden line, with your own values: `<!-- team-review reviewer=P-001-reviewer-1 model=gpt-6.3-astra/high head=<full sha> -->`. Read-only: never push, approve on GitHub or merge. Labels from `review_labels`: on blockers add `changes` and remove `approved`; on a clean review add `approved` and remove `changes` only if `agent_may_set_approved` is true, else leave labels alone. Repository rules win.
+- **Tester:** post acceptance cases (given, when, then) on the task before implementation. For each head asked about, one PR comment whose first line is `VERIFICATION tester=P-001-tester-1 head=<full sha> result=<pass|fail>`, then three sections: `Automated checks`, `Runtime evidence`, `Not exercised` (write `none` when empty). `pass` only when every case is covered and each unexercised case has a stated reason.
+- **Ready:** on the exact current head, the latest review of every assigned reviewer clears it and the tester reports `pass`. A new commit voids them all. Then the claimant sets the `awaiting owner: merge #N` gate; the merge stays the owner's.
 
 ## Rules
 
