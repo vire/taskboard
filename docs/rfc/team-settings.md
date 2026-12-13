@@ -75,7 +75,7 @@ Plan IDs can repeat after `new`. Archive and remove the selected board's plan ov
       "purpose": "Independent reviewer",
       "owns": "Inspect the implementation independently against requirements. Check correctness, maintainability and unnecessary complexity.",
       "default": 1, "max": 2,
-      "review_command": "/theo-code-review <pr> post",
+      "review_command": "/code-review <pr>",
       "runtime": "codex", "model": "gpt-6.3-astra", "effort": "high",
       "escalation": null, "access": "read-only",
       "prompt": "Stay read-only. Trace connected behavior. Reproduce material findings. Send repairs to the responsible implementer. Recheck the final snapshot before clearing findings."
