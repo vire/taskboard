@@ -1,5 +1,6 @@
 """Run with: python3 -m unittest discover -s tests"""
 import contextlib
+import copy
 import importlib.util
 import io
 import json
@@ -9,6 +10,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import textwrap
 import time
 import unittest
 from unittest import mock
@@ -1053,6 +1055,290 @@ class StandupTest(BoardCase):
         self.assertIn("  no open gates", out)
         for head in ("PEOPLE", "PLANS", "RISKS"):
             self.assertEqual(self.section(out, head), ["  none"], head)
+
+
+class TeamTest(BoardCase):
+    """Team settings: built-in team, .taskboard/team.json, per-plan overrides, `team` lookups, preview and save."""
+    worktrees = 0
+    ROLES = ["coordinator", "implementer", "tester", "reviewer", "consultant"]
+
+    def root(self, *parts):
+        return os.path.join(self.main, ".git", "taskboard", *parts)
+
+    def builtin(self):
+        return json.loads(self.ok(self.main, "team"))
+
+    def write(self, path, data):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        pathlib.Path(path).write_text(data if isinstance(data, str) else json.dumps(data))
+
+    def team(self, *argv, board=None):
+        return json.loads(self.ok(self.main, *(["--board", board] if board else []), "team", *argv))
+
+    def refused(self, *argv, board=None):
+        code, out = self.tb(self.main, *(["--board", board] if board else []), "team", *argv)
+        self.assertEqual(code, 1, out)
+        return out
+
+    def test_without_files_team_prints_the_builtin_team_and_writes_nothing(self):
+        team = self.builtin()
+        self.assertEqual(list(team["roles"]), self.ROLES)
+        self.assertEqual(team["version"], 1)
+        self.assertEqual(team["review_labels"], {"approved": "ai-approved", "changes": "ai-request-changes",
+                                                 "agent_may_set_approved": False})
+        r = team["roles"]
+        self.assertEqual((r["coordinator"]["model"], r["coordinator"]["effort"]), ("gpt-6.2-sol", "medium"))
+        self.assertEqual(r["implementer"]["escalation"]["model"], "gpt-6.3-astra")
+        self.assertEqual(r["tester"]["escalation"]["model"], "gpt-6.1-terra")
+        self.assertEqual((r["reviewer"]["default"], r["reviewer"]["max"]), (1, 2))
+        self.assertEqual(r["reviewer"]["review_command"], "/code-review <pr>")
+        self.assertEqual((r["consultant"]["default"], r["consultant"]["max"]), (0, 1))
+        self.assertEqual([n for n in self.ROLES if r[n]["access"] == "write"], ["implementer"])
+        self.assertEqual([f for f in os.listdir(self.root()) if f.startswith("team")], [])
+
+    def test_builtin_flag_prints_the_builtin_team_even_with_a_team_file(self):
+        builtin = self.builtin()
+        solo = copy.deepcopy(builtin)
+        solo["roles"] = {"coordinator": solo["roles"]["coordinator"]}
+        self.write(self.root("team.json"), solo)
+        self.assertEqual(self.team("--builtin"), builtin)
+        self.assertIn("--builtin", self.refused("--builtin", "--plan", "P-001"))
+
+    def test_repo_file_replaces_the_whole_team(self):
+        team = self.builtin()
+        team["name"] = "Solo"
+        team["roles"] = {"coordinator": team["roles"]["coordinator"]}
+        self.write(self.root("team.json"), team)
+        got = self.team()
+        self.assertEqual((got["name"], list(got["roles"])), ("Solo", ["coordinator"]))
+
+    def test_invalid_repo_files_fail_naming_file_and_field(self):
+        def edit(fn):
+            def apply(t):
+                fn(t)
+                return t
+            return apply
+
+        R = lambda t: t["roles"]  # noqa: E731
+        cases = [
+            (edit(lambda t: t.update(extra=1)), "extra"),
+            (edit(lambda t: t.pop("name")), "name"),
+            (edit(lambda t: t.update(version=2)), "version"),
+            (edit(lambda t: R(t).pop("coordinator")), "roles.coordinator"),
+            (edit(lambda t: R(t).update(steward=R(t)["tester"])), "roles.steward"),
+            (edit(lambda t: R(t)["reviewer"].pop("prompt")), "roles.reviewer.prompt"),
+            (edit(lambda t: R(t)["reviewer"].update(colour="red")), "roles.reviewer.colour"),
+            (edit(lambda t: R(t)["implementer"].update(model="")), "roles.implementer.model"),
+            (edit(lambda t: R(t)["implementer"].update(model="gpt 6")), "roles.implementer.model"),
+            (edit(lambda t: R(t)["implementer"].update(runtime="vim")), "roles.implementer.runtime"),
+            (edit(lambda t: R(t)["implementer"].update(effort="max")), "roles.implementer.effort"),
+            (edit(lambda t: R(t)["implementer"].update(purpose="  ")), "roles.implementer.purpose"),
+            (edit(lambda t: R(t)["implementer"].update(review_command="/x <pr>")), "roles.implementer.review_command"),
+            (edit(lambda t: R(t)["reviewer"].update(review_command="/code-review")), "roles.reviewer.review_command"),
+            (edit(lambda t: R(t)["reviewer"].update(max=3)), "roles.reviewer.max"),
+            (edit(lambda t: R(t)["reviewer"].update(default=0)), "roles.reviewer.default"),
+            (edit(lambda t: R(t)["implementer"].update(default=3)), "roles.implementer.default"),
+            (edit(lambda t: R(t)["implementer"].update(default=True)), "roles.implementer.default"),
+            (edit(lambda t: R(t)["coordinator"].update(default=2, max=2)), "roles.coordinator"),
+            (edit(lambda t: R(t)["consultant"].update(default=1)), "roles.consultant.default"),
+            (edit(lambda t: R(t)["reviewer"].update(access="write")), "roles.reviewer.access"),
+            (edit(lambda t: R(t)["implementer"].update(access="read-only")), "roles.implementer.access"),
+            (edit(lambda t: R(t)["implementer"]["escalation"].pop("when")), "roles.implementer.escalation.when"),
+            (edit(lambda t: t["review_labels"].update(changes="ai-approved")), "review_labels"),
+            (edit(lambda t: t["review_labels"].update(agent_may_set_approved="yes")),
+             "review_labels.agent_may_set_approved"),
+        ]
+        for fn, field in cases:
+            with self.subTest(field=field):
+                self.write(self.root("team.json"), fn(self.builtin_copy()))
+                out = self.refused()
+                self.assertIn("team.json", out)
+                self.assertIn(field, out)
+        good = json.dumps(self.builtin_copy())
+        dup = good.replace('"roles": {', '"roles": {"coordinator": {}, ', 1)
+        self.write(self.root("team.json"), dup)
+        self.assertIn("duplicate key 'coordinator'", self.refused())
+        self.write(self.root("team.json"), "{not json")
+        self.assertIn("team.json", self.refused())
+
+    def builtin_copy(self):
+        os.makedirs(self.root(), exist_ok=True)
+        path = self.root("team.json")
+        held = pathlib.Path(path).read_text() if os.path.exists(path) else None
+        if held is not None:
+            os.remove(path)
+        try:
+            return self.builtin()
+        finally:
+            if held is not None:
+                pathlib.Path(path).write_text(held)
+
+    def test_plan_override_changes_listed_fields_and_inherits_the_rest(self):
+        plan, _ = self.seed(1)
+        self.write(self.root(f"team-{plan}.json"), {"version": 1, "roles": {
+            "implementer": {"default": 2, "effort": "xhigh"}, "tester": {"escalation": None}}})
+        got = self.team("--plan", plan)["roles"]
+        self.assertEqual((got["implementer"]["default"], got["implementer"]["effort"]), (2, "xhigh"))
+        self.assertEqual(got["implementer"]["model"], "gpt-6.2-sol")
+        self.assertIsNone(got["tester"]["escalation"])
+        base = self.team()["roles"]
+        self.assertEqual((base["implementer"]["default"], base["tester"]["escalation"]["model"]), (1, "gpt-6.1-terra"))
+
+    def test_plan_override_refusals_name_the_plan_file(self):
+        plan, _ = self.seed(1)
+        cases = [
+            ({"version": 1, "roles": {"implementer": {"default": 3}}}, "roles.implementer.default"),
+            ({"version": 1, "roles": {"implementer": {"max": 5}}}, "roles.implementer.max"),
+            ({"version": 1, "roles": {"reviewer": {"access": "write"}}}, "roles.reviewer.access"),
+            ({"version": 1, "roles": {"reviewer": {"review_command": "/x <pr>"}}}, "roles.reviewer.review_command"),
+            ({"version": 1, "roles": {}, "review_labels": {}}, "review_labels"),
+            ({"roles": {"implementer": {"default": 2}}}, "version"),
+            ({"version": 1, "roles": {"steward": {"default": 1}}}, "roles.steward"),
+            ({"version": 1, "roles": {"implementer": {"model": None}}}, "roles.implementer.model"),
+        ]
+        for data, field in cases:
+            with self.subTest(field=field):
+                self.write(self.root(f"team-{plan}.json"), data)
+                out = self.refused("--plan", plan)
+                self.assertIn(f"team-{plan}.json", out)
+                self.assertIn(field, out)
+        team = self.builtin_copy()
+        del team["roles"]["consultant"]
+        self.write(self.root("team.json"), team)
+        self.write(self.root(f"team-{plan}.json"), {"version": 1, "roles": {"consultant": {"default": 1}}})
+        self.assertIn("roles.consultant", self.refused("--plan", plan))
+
+    def test_plan_overrides_belong_to_their_board(self):
+        root_plan, _ = self.seed(1)
+        bill_plan = self.ok(self.main, "--board", "billing", "plan", "Billing")
+        self.assertEqual(root_plan, bill_plan)
+        self.write(self.root("boards", "billing", f"team-{bill_plan}.json"),
+                   {"version": 1, "roles": {"implementer": {"default": 2}}})
+        self.assertEqual(self.team("--plan", root_plan)["roles"]["implementer"]["default"], 1)
+        self.assertEqual(self.team("--plan", bill_plan, board="billing")["roles"]["implementer"]["default"], 2)
+
+    def test_role_view_gives_the_owner_name_and_that_roles_settings(self):
+        plan, _ = self.seed(1)
+        got = self.team("--plan", plan, "--role", "implementer", "--slot", "2")
+        self.assertEqual((got["owner"], got["plan"], got["role"], got["slot"]),
+                         (f"{plan}-implementer-2", plan, "implementer", 2))
+        self.assertEqual((got["model"], got["effort"], got["access"]), ("gpt-6.2-sol", "high", "write"))
+        self.assertEqual(got["review_labels"]["changes"], "ai-request-changes")
+        self.assertIsNone(got["board"])
+        got = self.team("--plan", plan, "--role", "reviewer")
+        self.assertEqual((got["owner"], got["review_command"]), (f"{plan}-reviewer-1", "/code-review <pr>"))
+        bill = self.ok(self.main, "--board", "billing", "plan", "Billing")
+        self.assertEqual(self.team("--plan", bill, "--role", "tester", board="billing")["board"], "billing")
+
+    def test_lookup_refusals_exit_1_and_log_nothing(self):
+        plan, _ = self.seed(1)
+        self.assertIn("P-009", self.refused("--plan", "P-009"))
+        self.assertIn("slot", self.refused("--plan", plan, "--role", "implementer", "--slot", "0"))
+        self.assertIn("slot", self.refused("--plan", plan, "--role", "implementer", "--slot", "3"))
+        self.assertIn("steward", self.refused("--plan", plan, "--role", "steward"))
+        self.assertIn("--plan", self.refused("--role", "tester"))
+        team = self.builtin_copy()
+        del team["roles"]["tester"]
+        self.write(self.root("team.json"), team)
+        self.assertIn("tester", self.refused("--plan", plan, "--role", "tester"))
+        log = pathlib.Path(self.root("log.jsonl")).read_text()
+        self.assertNotIn('"team"', log)
+
+    def test_preview_then_save_writes_exactly_the_previewed_bytes(self):
+        team = self.builtin_copy()
+        team["name"] = "Ours"
+        cand = os.path.join(self.tmp.name, "cand.json")
+        self.write(cand, team)
+        preview = self.ok(self.main, "team", "--preview", cand)
+        self.assertTrue(preview.endswith("expect: absent"), preview)
+        self.assertFalse(os.path.exists(self.root("team.json")))
+        out = self.ok(self.main, "team", "--save", cand, "--expect", "absent")
+        saved = pathlib.Path(self.root("team.json")).read_text()
+        self.assertTrue(preview.startswith(saved), (preview, saved))
+        self.assertEqual(json.loads(saved), team)
+        sha = tb.hashlib.sha256(saved.encode()).hexdigest()
+        self.assertIn(sha, out)
+        again = self.ok(self.main, "team", "--preview", cand)
+        self.assertIn("no change", again)
+        self.assertTrue(again.endswith(f"expect: {sha}"), again)
+        self.assertIn("no change", self.ok(self.main, "team", "--save", cand, "--expect", sha))
+        team["name"] = "Ours 2"
+        self.write(cand, team)
+        diff = self.ok(self.main, "team", "--preview", cand)
+        self.assertIn('-  "name": "Ours"', diff)
+        self.assertIn('+  "name": "Ours 2"', diff)
+        self.assertEqual(self.team()["name"], "Ours")
+
+    def test_save_refuses_stale_expect_invalid_input_and_writes_through_any_board(self):
+        team = self.builtin_copy()
+        cand = os.path.join(self.tmp.name, "cand.json")
+        self.write(cand, team)
+        self.ok(self.main, "team", "--save", cand, "--expect", "absent")
+        before = pathlib.Path(self.root("team.json")).read_text()
+        team["name"] = "Changed"
+        self.write(cand, team)
+        self.assertIn("changed", self.refused("--save", cand, "--expect", "absent"))
+        self.assertIn("changed", self.refused("--save", cand, "--expect", "0" * 64))
+        self.assertIn("--expect", self.refused("--save", cand))
+        self.write(cand, "{broken")
+        sha = tb.hashlib.sha256(before.encode()).hexdigest()
+        self.assertIn("cand.json", self.refused("--save", cand, "--expect", sha))
+        self.assertEqual(pathlib.Path(self.root("team.json")).read_text(), before)
+        team["name"] = "Via stdin on billing"
+        with mock.patch("sys.stdin", io.StringIO(json.dumps(team))):
+            self.ok(self.main, "--board", "billing", "team", "--save", "-", "--expect", sha)
+        self.assertEqual(self.team()["name"], "Via stdin on billing")
+        self.assertFalse(os.path.exists(self.root("boards", "billing", "team.json")))
+
+    def test_new_archives_and_removes_plan_overrides_but_keeps_the_team_file(self):
+        plan, _ = self.seed(1)
+        self.write(self.root("team.json"), self.builtin_copy())
+        self.write(self.root(f"team-{plan}.json"), {"version": 1, "roles": {"implementer": {"default": 2}}})
+        out = self.ok(self.main, "new")
+        self.assertIn(f"taskboard/team-{plan}.json", out)
+        self.assertTrue(os.path.exists(self.root("team.json")))
+        self.assertFalse(os.path.exists(self.root(f"team-{plan}.json")))
+        bill = self.ok(self.main, "--board", "billing", "plan", "Billing")
+        self.write(self.root("boards", "billing", f"team-{bill}.json"), {"version": 1, "roles": {}})
+        self.ok(self.main, "--board", "billing", "new")
+        self.assertFalse(os.path.exists(self.root("boards", "billing", f"team-{bill}.json")))
+        self.assertTrue(os.path.exists(self.root("team.json")))
+
+
+class SetupTeamSkillTest(unittest.TestCase):
+    """Every AskUserQuestion batch in the setup-team skill fits the tool: at most 4 questions, 2 to 4 options each,
+    headers of at most 12 characters."""
+    SKILL = os.path.join(os.path.dirname(__file__), "..", "skills", "setup-team", "SKILL.md")
+    CALL = re.compile(r"^(?:Call\b|One call\b|Final call\b)")
+    QUESTION = re.compile(r"^\[([^\]]+)\] (\S.*\?)$")
+
+    def calls(self):
+        text = pathlib.Path(self.SKILL).read_text()
+        calls, current, pending = [], None, None
+        for block in re.findall(r"```text\n(.*?)```", text, re.S):
+            for line in textwrap.dedent(block).splitlines():
+                if self.CALL.match(line):
+                    current = []
+                    calls.append((line, current))
+                elif self.QUESTION.match(line):
+                    self.assertIsNotNone(current, f"question outside a call: {line}")
+                    pending = [self.QUESTION.match(line).group(1), None]
+                    current.append(pending)
+                elif line.startswith("  ") and pending is not None and pending[1] is None:
+                    pending[1] = [o.strip() for o in line.split("|")]
+        return calls
+
+    def test_question_batches_fit_ask_user_question(self):
+        calls = self.calls()
+        self.assertGreaterEqual(len(calls), 3)
+        for name, questions in calls:
+            with self.subTest(call=name):
+                self.assertTrue(1 <= len(questions) <= 4, questions)
+                for header, options in questions:
+                    self.assertLessEqual(len(header), 12, header)
+                    self.assertIsNotNone(options, header)
+                    self.assertTrue(2 <= len(options) <= 4, (header, options))
+                    self.assertNotIn("Other", options, header)
 
 
 if __name__ == "__main__":

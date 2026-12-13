@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import copy
 import datetime as dt
+import difflib
 import fcntl
 import graphlib
 import hashlib
@@ -55,6 +57,80 @@ PR_REF = re.compile(r"(?:#|\bPR\s*#?)(\d{2,})\b")
 MERGED = re.compile(r"(?:#|\bPR\s*#?)(\d{2,})\b(?:\s+is)?\s+\(?merged\b(?!\s+(?:origin/)?main\b|\s+with\b)", re.I)
 STAMP = "%Y-%m-%dT%H:%M:%SZ"
 EXIT_ERROR, EXIT_NOTHING, EXIT_ATTENTION, EXIT_BUSY = 1, 3, 4, 75
+
+# Team settings: the built-in team, overridden by <root>/team.json, then field by field by <board dir>/team-<plan>.json.
+TEAM_FILE = "team.json"
+TEAM_ROLES = ("coordinator", "implementer", "tester", "reviewer", "consultant")
+TEAM_KEYS = ("version", "name", "review_labels", "roles")
+ROLE_KEYS = ("purpose", "owns", "default", "max", "runtime", "model", "effort", "escalation", "access", "prompt")
+PLAN_ROLE_KEYS = ("default", "runtime", "model", "effort", "escalation")  # all a plan file may change
+LABEL_KEYS = ("approved", "changes", "agent_may_set_approved")
+ESCALATION_KEYS = ("runtime", "model", "effort", "when")
+RUNTIMES = ("codex", "claude")
+EFFORTS = ("low", "medium", "high", "xhigh")
+FIXED_COUNTS = {"coordinator": (1, 1), "tester": (1, 1), "consultant": (0, 1)}  # (default, max)
+BUILTIN_TEAM = {
+    "version": 1,
+    "name": "Default team",
+    "review_labels": {"approved": "ai-approved", "changes": "ai-request-changes", "agent_may_set_approved": False},
+    "roles": {
+        "coordinator": {
+            "purpose": "Coordinator / integrator",
+            "owns": "Own scope, task decomposition, dependencies, shared contracts, integration, progress reporting "
+                    "and final delivery.",
+            "default": 1, "max": 1,
+            "runtime": "codex", "model": "gpt-6.2-sol", "effort": "medium",
+            "escalation": None, "access": "read-only",
+            "prompt": "Be the single coordination owner. Add implementers only for independent slices with an agreed "
+                      "shared contract. Do not add a supervisor.",
+        },
+        "implementer": {
+            "purpose": "Implementer",
+            "owns": "Own one bounded implementation slice, its tests and its review repairs.",
+            "default": 1, "max": 2,
+            "runtime": "codex", "model": "gpt-6.2-sol", "effort": "high",
+            "escalation": {"runtime": "codex", "model": "gpt-6.3-astra", "effort": "high",
+                           "when": "Use for unusually difficult implementation, such as two failed attempts on the "
+                                   "same case."},
+            "access": "write",
+            "prompt": "Read the slice and acceptance cases. Confirm the shared contract. Write the spec, run a failing "
+                      "test, then implement.",
+        },
+        "tester": {
+            "purpose": "Test / verification engineer",
+            "owns": "Derive observable acceptance cases from requirements. Verify real boundaries, failures, "
+                    "cancellation, recovery and integration as applicable.",
+            "default": 1, "max": 1,
+            "runtime": "codex", "model": "gpt-6.2-sol", "effort": "high",
+            "escalation": {"runtime": "codex", "model": "gpt-6.1-terra", "effort": "high",
+                           "when": "Use for browser, visual and computer-use checks."},
+            "access": "read-only",
+            "prompt": "Share cases before implementation. Report automated checks, actual runtime evidence and "
+                      "anything you could not exercise separately.",
+        },
+        "reviewer": {
+            "purpose": "Independent reviewer",
+            "owns": "Inspect the implementation independently against requirements. Check correctness, "
+                    "maintainability and unnecessary complexity.",
+            "default": 1, "max": 2,
+            "review_command": "/code-review <pr>",
+            "runtime": "codex", "model": "gpt-6.3-astra", "effort": "high",
+            "escalation": None, "access": "read-only",
+            "prompt": "Stay read-only. Trace connected behavior. Reproduce material findings. Send repairs to the "
+                      "responsible implementer. Recheck the final snapshot before clearing findings.",
+        },
+        "consultant": {
+            "purpose": "Consultant / challenger",
+            "owns": "Advise when asked about ambiguous contracts, architecture tradeoffs, difficult diagnosis or "
+                    "disagreements.",
+            "default": 0, "max": 1,
+            "runtime": "codex", "model": "gpt-6.3-astra", "effort": "high",
+            "escalation": None, "access": "read-only",
+            "prompt": "Take one narrow question with concrete inputs and a required output. Recommend the smallest "
+                      "sound solution. Advice never replaces independent review.",
+        },
+    },
+}
 
 
 class BoardError(Exception):
@@ -400,8 +476,8 @@ class Repo:
         return pathlib.Path(self.board).read_text()
 
     @contextlib.contextmanager
-    def locked(self):
-        fd = os.open(self.lockfile, os.O_RDWR | os.O_CREAT, 0o644)
+    def locked(self, lockfile: str | None = None):
+        fd = os.open(lockfile or self.lockfile, os.O_RDWR | os.O_CREAT, 0o644)
         try:
             deadline = time.monotonic() + LOCK_WAIT_S
             while True:
@@ -1172,10 +1248,242 @@ def cmd_new(args, r: Repo) -> str:
             raise BoardError(f"{archive} lacks {', '.join(missing)}; nothing was reset")
         write_atomic(r.board, TEMPLATE)
         for name, path in files.items():
-            if name == "taskboard/log.jsonl" or name.startswith("backups/"):  # ponytail: other files stay, archived
+            # ponytail: other files stay, archived; plan team overrides go, since plan ids restart on a fresh board
+            if name == "taskboard/log.jsonl" or name.startswith("backups/") or re.fullmatch(r"taskboard/team-.+\.json", name):
                 os.remove(path)
         r.append_log({"cmd": "new", "note": archive})
     return f"archived {len(files)} files to {archive}:\n" + "\n".join(f"  {n}" for n in files) + f"\nfresh board at {r.board}"
+
+
+# ---------------------------------------------------------------- team settings
+
+
+def team_error(src: str, path: str, msg: str) -> BoardError:
+    return BoardError(f"{src}: {path}: {msg}")
+
+
+def no_duplicates(pairs: list) -> dict:
+    out: dict = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate key {k!r}")
+        out[k] = v
+    return out
+
+
+def parse_team_json(text: str, src: str) -> dict:
+    try:
+        data = json.loads(text, object_pairs_hook=no_duplicates)
+    except ValueError as e:  # JSONDecodeError is a ValueError too
+        raise BoardError(f"{src}: {e}") from None
+    if not isinstance(data, dict):
+        raise BoardError(f"{src}: expected a JSON object")
+    return data
+
+
+def check_keys(obj, required: tuple, src: str, path: str, why: str = "unknown field") -> None:
+    if not isinstance(obj, dict):
+        raise team_error(src, path or "(top)", "expected an object")
+    prefix = f"{path}." if path else ""
+    for k in obj:
+        if k not in required:
+            raise team_error(src, prefix + k, why)
+    for k in required:
+        if k not in obj:
+            raise team_error(src, prefix + k, "missing")
+
+
+def check_text(value, src: str, path: str, choices: tuple = (), word: bool = False) -> None:
+    if not isinstance(value, str) or not value.strip():
+        raise team_error(src, path, "must be a nonblank string")
+    if word and re.search(r"\s", value):
+        raise team_error(src, path, "must not contain whitespace")
+    if choices and value not in choices:
+        raise team_error(src, path, f"must be one of {', '.join(choices)}")
+
+
+def check_version(obj: dict, src: str) -> None:
+    if type(obj.get("version")) is not int or obj["version"] != 1:
+        raise team_error(src, "version", "must be the integer 1")
+
+
+def check_labels(labels, src: str) -> None:
+    check_keys(labels, LABEL_KEYS, src, "review_labels")
+    check_text(labels["approved"], src, "review_labels.approved", word=True)
+    check_text(labels["changes"], src, "review_labels.changes", word=True)
+    if labels["approved"] == labels["changes"]:
+        raise team_error(src, "review_labels", "approved and changes must be different labels")
+    if not isinstance(labels["agent_may_set_approved"], bool):
+        raise team_error(src, "review_labels.agent_may_set_approved", "must be true or false")
+
+
+def check_escalation(esc, src: str, path: str) -> None:
+    if esc is None:
+        return
+    check_keys(esc, ESCALATION_KEYS, src, path)
+    check_text(esc["runtime"], src, f"{path}.runtime", RUNTIMES)
+    check_text(esc["model"], src, f"{path}.model", word=True)
+    check_text(esc["effort"], src, f"{path}.effort", EFFORTS)
+    check_text(esc["when"], src, f"{path}.when")
+
+
+def check_counts(role: str, spec: dict, src: str) -> None:
+    p = f"roles.{role}"
+    for k in ("default", "max"):
+        if type(spec[k]) is not int:
+            raise team_error(src, f"{p}.{k}", "must be an integer")
+    d, m = spec["default"], spec["max"]
+    if role in FIXED_COUNTS and (d, m) != FIXED_COUNTS[role]:
+        fd, fm = FIXED_COUNTS[role]
+        raise team_error(src, f"{p}.{'default' if d != fd else 'max'}", f"the {role} uses {fd} of {fm}")
+    if role == "reviewer" and m != 2:
+        raise team_error(src, f"{p}.max", "must be 2")
+    if role == "reviewer" and d not in (1, 2):
+        raise team_error(src, f"{p}.default", "must be 1 or 2")
+    if role == "implementer" and not 1 <= d <= m:
+        raise team_error(src, f"{p}.default", f"must be from 1 to max ({m})")
+
+
+def check_role(role: str, spec, src: str) -> None:
+    p = f"roles.{role}"
+    if role not in TEAM_ROLES:
+        raise team_error(src, p, f"unknown role (version 1 knows {', '.join(TEAM_ROLES)})")
+    check_keys(spec, ROLE_KEYS + (("review_command",) if role == "reviewer" else ()), src, p)
+    for k in ("purpose", "owns", "prompt"):
+        check_text(spec[k], src, f"{p}.{k}")
+    check_text(spec["runtime"], src, f"{p}.runtime", RUNTIMES)
+    check_text(spec["model"], src, f"{p}.model", word=True)
+    check_text(spec["effort"], src, f"{p}.effort", EFFORTS)
+    check_escalation(spec["escalation"], src, f"{p}.escalation")
+    check_counts(role, spec, src)
+    access = "write" if role == "implementer" else "read-only"
+    if spec["access"] != access:
+        raise team_error(src, f"{p}.access", f"the {role} is {access}")
+    if role == "reviewer":
+        check_text(spec["review_command"], src, f"{p}.review_command")
+        if "<pr>" not in spec["review_command"]:
+            raise team_error(src, f"{p}.review_command", "must contain <pr> for the PR number")
+
+
+def check_team(team: dict, src: str) -> None:
+    check_keys(team, TEAM_KEYS, src, "")
+    check_version(team, src)
+    check_text(team["name"], src, "name")
+    check_labels(team["review_labels"], src)
+    if not isinstance(team["roles"], dict):
+        raise team_error(src, "roles", "expected an object")
+    if "coordinator" not in team["roles"]:
+        raise team_error(src, "roles.coordinator", "required")
+    for role, spec in team["roles"].items():
+        check_role(role, spec, src)
+
+
+def apply_plan(team: dict, over: dict, src: str) -> dict:
+    """A plan file replaces listed fields of roles the team has; then the merged team must still be valid."""
+    check_keys(over, ("version", "roles"), src, "", why="not allowed in a plan file")
+    check_version(over, src)
+    if not isinstance(over["roles"], dict):
+        raise team_error(src, "roles", "expected an object")
+    merged = copy.deepcopy(team)
+    for role, fields in over["roles"].items():
+        if role not in merged["roles"]:
+            raise team_error(src, f"roles.{role}", "not in the team")
+        if not isinstance(fields, dict):
+            raise team_error(src, f"roles.{role}", "expected an object")
+        for k in fields:
+            if k not in PLAN_ROLE_KEYS:
+                raise team_error(src, f"roles.{role}.{k}", f"not allowed in a plan file (only {', '.join(PLAN_ROLE_KEYS)})")
+        merged["roles"][role].update(fields)
+    check_team(merged, src)
+    return merged
+
+
+def team_text(r: Repo) -> str | None:
+    path = os.path.join(r.root, TEAM_FILE)
+    return pathlib.Path(path).read_text() if os.path.exists(path) else None
+
+
+def load_team(r: Repo, plan: str | None = None) -> dict:
+    path, text = os.path.join(r.root, TEAM_FILE), team_text(r)
+    team = copy.deepcopy(BUILTIN_TEAM) if text is None else parse_team_json(text, path)
+    check_team(team, path)
+    over = os.path.join(r.dir, f"team-{plan}.json") if plan else None
+    if over and os.path.exists(over):
+        team = apply_plan(team, parse_team_json(pathlib.Path(over).read_text(), over), over)
+    return team
+
+
+def render_team(team: dict) -> str:
+    return json.dumps(team, indent=2, ensure_ascii=False) + "\n"
+
+
+def sha256(text: str | None) -> str:
+    return "absent" if text is None else hashlib.sha256(text.encode()).hexdigest()
+
+
+def candidate_team(path: str) -> str:
+    """Validated canonical bytes of a candidate team file, from a path or '-' for stdin."""
+    src = "stdin" if path == "-" else path
+    try:
+        text = sys.stdin.read() if path == "-" else pathlib.Path(path).read_text()
+    except OSError as e:
+        raise BoardError(f"{src}: {e.strerror}") from None
+    team = parse_team_json(text, src)
+    check_team(team, src)
+    return render_team(team)
+
+
+def team_preview(args, r: Repo) -> str:
+    new, old = candidate_team(args.preview), team_text(r)
+    if old is None:
+        tail = []
+    elif old == new:
+        tail = ["no change"]
+    else:
+        tail = list(difflib.unified_diff(old.splitlines(), new.splitlines(), TEAM_FILE, "candidate", lineterm=""))
+    return new + "\n".join(tail + [f"expect: {sha256(old)}"])
+
+
+def team_save(args, r: Repo) -> str:
+    if not args.expect:
+        raise BoardError("--save needs --expect <sha256|absent>, the last line of --preview")
+    new, path = candidate_team(args.save), os.path.join(r.root, TEAM_FILE)
+    with r.locked(os.path.join(r.root, ".lock")):  # the team file is shared by every board, so the root lock
+        old = team_text(r)
+        if sha256(old) != args.expect:
+            raise BoardError(f"{TEAM_FILE} changed since the preview (now {sha256(old)}); run --preview again")
+        if old == new:
+            return f"no change: {path} already holds these bytes (sha256 {sha256(old)})"
+        write_atomic(path, new)
+        r.append_log({"cmd": "team", "note": f"saved {TEAM_FILE} sha256 {sha256(new)}"})
+    return f"saved {path} (sha256 {sha256(new)})"
+
+
+def role_view(team: dict, args, r: Repo) -> dict:
+    spec = team["roles"].get(args.role)
+    if spec is None:
+        raise BoardError(f"role {args.role!r} is not in this team (it has {', '.join(team['roles'])})")
+    if not 1 <= args.slot <= spec["max"]:
+        raise BoardError(f"slot {args.slot} is outside 1..{spec['max']} for the {args.role}")
+    return {"owner": f"{args.plan}-{args.role}-{args.slot}", "plan": args.plan, "board": r.board_name or None,
+            "role": args.role, "slot": args.slot, **spec, "review_labels": team["review_labels"]}
+
+
+def cmd_team(args, r: Repo) -> str:
+    if args.save:
+        return team_save(args, r)
+    if args.preview:
+        return team_preview(args, r)
+    if args.builtin:
+        if args.plan or args.role:
+            raise BoardError("--builtin prints the built-in team only; drop --plan and --role")
+        return json.dumps(BUILTIN_TEAM, indent=2, ensure_ascii=False)
+    if args.role and not args.plan:
+        raise BoardError("--role needs --plan: the owner name is <plan>-<role>-<slot>")
+    if args.plan and Board(r.read()).find(args.plan)[0] != "Plans":
+        raise BoardError(f"{args.plan} is a task, not a plan")
+    team = load_team(r, args.plan)
+    return json.dumps(role_view(team, args, r) if args.role else team, indent=2, ensure_ascii=False)
 
 
 def parser() -> argparse.ArgumentParser:
@@ -1263,6 +1571,18 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--force", action="store_true", help="even with tasks in progress")
     s = cmd("restore", cmd_restore, "list backups, or restore one by name or path")
     s.add_argument("backup", nargs="?")
+    s = cmd("team", cmd_team, "print the effective team as JSON: built-in, else .taskboard/team.json, then the plan's "
+            "team-<plan>.json; --role prints one agent's settings and owner name; --preview and --save write team.json")
+    s.add_argument("--plan", help="apply this plan's overrides from the selected board")
+    s.add_argument("--role", help="one role's settings, with owner <plan>-<role>-<slot> (needs --plan)")
+    s.add_argument("--slot", type=int, default=1, help="agent number within the role, 1..max (default 1)")
+    g = s.add_mutually_exclusive_group()
+    g.add_argument("--builtin", action="store_true", help="the built-in team, ignoring team.json (setup starts here)")
+    g.add_argument("--preview", metavar="FILE", help="validate a candidate team file ('-' for stdin), print the bytes "
+                   "--save would write, a diff against team.json and 'expect: <sha256|absent>'")
+    g.add_argument("--save", metavar="FILE", help="write a candidate team file ('-' for stdin) to team.json under the "
+                   "root lock, only if team.json still matches --expect")
+    s.add_argument("--expect", metavar="SHA256", help="with --save: the 'expect:' value --preview printed")
     return p
 
 
@@ -1282,7 +1602,8 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_BUSY
     except (BoardError, OSError) as e:
         print(f"taskboard: {e}", file=sys.stderr)
-        if r and args.cmd not in ("list", "show", "init", "standup"):
+        reads = args.cmd in ("list", "show", "init", "standup") or (args.cmd == "team" and not args.save)
+        if r and not reads:
             with contextlib.suppress(OSError):  # a refusal is history too, but must not change the outcome
                 r.append_log({"cmd": args.cmd, "exit": EXIT_ERROR, "reason": str(e),
                               **({"id": args.id} if getattr(args, "id", None) else {})})
